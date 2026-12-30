@@ -8,9 +8,8 @@ license = "MIT or GPL-3.0-only"
 anyhow = "1"
 jaq-core = "3"
 jaq-std = "3"
-crab_nbt = { git = "https://github.com/Vonr/CrabNBT.git", branch = "nbtq" }
+nbt2 = "0.0.10"
 owo-colors = { version = "4", optional = true, features = ["supports-colors"] }
-bytes = "1"
 
 [features]
 colours = ["dep:owo-colors"]

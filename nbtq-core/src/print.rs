@@ -1,8 +1,10 @@
-use crab_nbt::{NbtCompound, NbtTag};
+use nbt2::{java_string::SmallJavaString, prelude::*};
 #[cfg(feature = "colours")]
 pub use owo_colors;
 #[cfg(feature = "colours")]
 use owo_colors::{OwoColorize, Style};
+
+use crate::OwnedListIterator;
 
 type Result<T = (), E = std::fmt::Error> = std::result::Result<T, E>;
 
@@ -101,7 +103,7 @@ impl WriterOptions {
 
 pub fn write_snbt_string<W: std::fmt::Write>(
     writer: &mut W,
-    value: &NbtTag,
+    value: &OwnedTag,
     options: WriterOptions,
 ) -> Result {
     let mut writer = SnbtWriter::new(writer, options);
@@ -109,7 +111,7 @@ pub fn write_snbt_string<W: std::fmt::Write>(
     Ok(())
 }
 
-pub fn to_snbt_string(value: &NbtTag, options: WriterOptions) -> Result<String> {
+pub fn to_snbt_string(value: &OwnedTag, options: WriterOptions) -> Result<String> {
     let mut s = String::new();
     let mut writer = SnbtWriter::new(&mut s, options);
     writer.write_element(value)?;
@@ -134,24 +136,10 @@ impl<'writer, W: std::fmt::Write> SnbtWriter<'writer, W> {
     }
 
     fn write_string(&mut self, s: &str) -> Result {
-        let should_quote = match self.options.quote_mode {
-            QuoteMode::Always => true,
-            QuoteMode::IfNeeded => !s.chars().all(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '_')),
-            QuoteMode::Never => false,
-        };
-
-        if should_quote {
-            if let Some(styles) = self.options.styles() {
-                write!(self.output, "{:?}", s.style(styles.strings))?;
-            } else {
-                write!(self.output, "{s:?}")?;
-            }
+        if let Some(styles) = self.options.styles() {
+            write!(self.output, "{}", s.style(styles.strings))?;
         } else {
-            if let Some(styles) = self.options.styles() {
-                write!(self.output, "{}", s.style(styles.strings))?;
-            } else {
-                self.output.write_str(s)?;
-            }
+            self.output.write_str(s)?;
         }
 
         Ok(())
@@ -160,7 +148,7 @@ impl<'writer, W: std::fmt::Write> SnbtWriter<'writer, W> {
     fn write_primitive_array<'b>(
         &mut self,
         prefix: &str,
-        iter: &'b [impl Into<NbtTag> + 'b + Copy],
+        iter: &'b [impl Into<OwnedTag> + 'b + Copy],
     ) -> Result {
         if iter.is_empty() {
             self.output.write_str("[]")?;
@@ -214,7 +202,7 @@ impl<'writer, W: std::fmt::Write> SnbtWriter<'writer, W> {
         Ok(())
     }
 
-    fn write_list(&mut self, list: &[NbtTag]) -> Result {
+    fn write_list(&mut self, list: &OwnedList) -> Result {
         if list.is_empty() {
             self.output.write_str("[]")?;
             return Ok(());
@@ -224,14 +212,22 @@ impl<'writer, W: std::fmt::Write> SnbtWriter<'writer, W> {
 
         self.options.depth += 1;
         let mut first = true;
-        for v in list {
+        for v in OwnedListIterator::new(list.clone()) {
             if !first {
                 self.output.write_char(',')?;
             }
 
             self.new_line()?;
             first = false;
-            self.write_element(v)?;
+
+            if let OwnedTag::Compound(compound) = &v
+                && compound.len() == 1
+                && compound[0].0.is_empty()
+            {
+                self.write_element(&compound[0].1)?;
+            } else {
+                self.write_element(&v)?;
+            }
         }
 
         self.options.depth -= 1;
@@ -241,8 +237,8 @@ impl<'writer, W: std::fmt::Write> SnbtWriter<'writer, W> {
         Ok(())
     }
 
-    fn write_compound(&mut self, compound: &NbtCompound) -> Result {
-        if compound.child_tags.is_empty() {
+    fn write_compound(&mut self, compound: &[(SmallJavaString, OwnedTag)]) -> Result {
+        if compound.is_empty() {
             self.output.write_str("{}")?;
             return Ok(());
         }
@@ -252,7 +248,7 @@ impl<'writer, W: std::fmt::Write> SnbtWriter<'writer, W> {
         self.options.depth += 1;
 
         let mut first = true;
-        for (k, v) in compound.child_tags.iter() {
+        for (k, v) in compound.iter() {
             if !first {
                 self.output.write_char(',')?;
             }
@@ -264,7 +260,11 @@ impl<'writer, W: std::fmt::Write> SnbtWriter<'writer, W> {
             if let Some(styles) = self.options.styles_mut() {
                 std::mem::swap(&mut styles.strings, &mut styles.keys);
             }
-            let result = self.write_string(k);
+            let result = self.write_string(
+                &BorrowedTag::String(k)
+                    .display(SnbtEncodeOptions::JAVA_1_21_5)
+                    .to_string(),
+            );
             if let Some(styles) = self.options.styles_mut() {
                 std::mem::swap(&mut styles.strings, &mut styles.keys);
             }
@@ -286,26 +286,26 @@ impl<'writer, W: std::fmt::Write> SnbtWriter<'writer, W> {
     }
 
     /// Write a value to the output.
-    pub fn write_element(&mut self, value: &NbtTag) -> Result {
-        use NbtTag::*;
+    pub fn write_element(&mut self, value: &OwnedTag) -> Result {
+        use OwnedTag::*;
 
         match value {
-            Byte(v) => self.write_primitive("b", v)?,
-            Short(v) => self.write_primitive("s", v)?,
+            Byte(v) => self.write_primitive("B", v)?,
+            Short(v) => self.write_primitive("S", v)?,
             Int(v) => self.write_primitive("", v)?,
-            Long(v) => self.write_primitive("l", v)?,
-            Float(v) => self.write_primitive("f", v)?,
-            Double(v) => self.write_primitive("d", v)?,
-            ByteArray(v) => self.write_primitive_array(
-                "B;",
-                &v.iter()
-                    .copied()
-                    .map(|v| i8::from_ne_bytes([v]))
-                    .collect::<Box<[_]>>(),
+            Long(v) => self.write_primitive("L", v)?,
+            Float(v) => self.write_primitive("F", v)?,
+            Double(v) => self.write_primitive("D", v)?,
+            ByteArray(v) => {
+                self.write_primitive_array("B;", &v.iter().copied().collect::<Box<[_]>>())?
+            }
+            String(v) => self.write_string(
+                &BorrowedTag::String(v)
+                    .display(SnbtEncodeOptions::JAVA_1_21_5)
+                    .to_string(),
             )?,
             IntArray(v) => self.write_primitive_array("I;", v)?,
             LongArray(v) => self.write_primitive_array("L;", v)?,
-            String(v) => self.write_string(v)?,
             List(v) => self.write_list(v)?,
             Compound(v) => self.write_compound(v)?,
             End => (),

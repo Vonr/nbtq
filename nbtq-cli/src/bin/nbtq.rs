@@ -1,6 +1,6 @@
 use std::io::{IsTerminal, Read, Write};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 pub use anyhow::{Error, Result};
 use clap::builder::PossibleValue;
 use clap::{ArgAction, CommandFactory, Parser};
@@ -9,7 +9,8 @@ use flate2::write::{GzDecoder, GzEncoder};
 use jaq_core::load::{Arena, Loader};
 use jaq_core::{Ctx, Vars, data, unwrap_valr};
 use nbtq_core::Val;
-use nbtq_core::nbt::{Nbt, NbtCompound, NbtTag};
+use nbtq_core::nbt::java_string::SmallJavaString;
+use nbtq_core::nbt::{self, prelude::*};
 use nbtq_core::print::{QuoteMode, WriterStyles};
 
 #[derive(Parser, Debug)]
@@ -97,10 +98,10 @@ enum OutputFormat {
 }
 
 impl OutputFormat {
-    fn write(self, writer: &mut impl std::io::Write, value: Nbt) -> Result<()> {
+    fn write(self, writer: &mut impl std::io::Write, value: OwnedTag) -> Result<()> {
         match self {
             OutputFormat::Nbt => Self::write_nbt(writer, value),
-            OutputFormat::Snbt => Self::write_snbt(writer, NbtTag::Compound(value.root_tag)),
+            OutputFormat::Snbt => Self::write_snbt(writer, value),
             OutputFormat::Gzip | OutputFormat::Gzip6 => Self::write_gzip(6, writer, value),
             OutputFormat::Gzip1 => Self::write_gzip(1, writer, value),
             OutputFormat::Gzip2 => Self::write_gzip(2, writer, value),
@@ -114,18 +115,23 @@ impl OutputFormat {
         }
     }
 
-    fn write_nbt(writer: &mut impl std::io::Write, value: Nbt) -> Result<()> {
-        value.write_to_writer(writer)?;
+    fn write_nbt(writer: &mut impl std::io::Write, value: OwnedTag) -> Result<()> {
+        value.write(writer, NbtEncodeOptions::JAVA_1_21_5)?;
         Ok(())
     }
 
-    fn write_gzip(level: u8, writer: &mut impl std::io::Write, value: Nbt) -> Result<()> {
+    fn write_gzip(level: u8, writer: &mut impl std::io::Write, value: OwnedTag) -> Result<()> {
         let mut encoder = GzEncoder::new(writer, Compression::new(level as u32));
         Self::write_nbt(&mut encoder, value)
     }
 
-    fn write_snbt(writer: &mut impl std::io::Write, value: NbtTag) -> Result<()> {
-        writer.write_all(value.to_string().as_bytes())?;
+    fn write_snbt(writer: &mut impl std::io::Write, value: OwnedTag) -> Result<()> {
+        writer.write_all(
+            value
+                .display(SnbtEncodeOptions::JAVA_1_21_5)
+                .to_string()
+                .as_bytes(),
+        )?;
         Ok(())
     }
 }
@@ -250,7 +256,9 @@ fn main() -> Result<()> {
         };
 
         input_format = OutputFormat::Snbt;
-        input.parse().context("input should be SNBT")?
+        snbt_parser(SnbtDecodeOptions::JAVA_1_21_5)
+            .parse(&input)
+            .map_err(|e| anyhow!("input should be snbt: {e}"))?
     } else {
         let mut input = Vec::new();
         if let Some(path) = path
@@ -262,37 +270,61 @@ fn main() -> Result<()> {
             stdin.read_to_end(&mut input)?;
         }
 
-        Nbt::read(&mut input.as_slice())
-            .or_else(|_| {
-                let decoded = Vec::new();
-                let mut decoder = GzDecoder::new(decoded);
-                decoder.write_all(&input)?;
-                input = decoder.finish().context("gzip decode failure")?;
-                input_format = OutputFormat::Gzip6;
-                Nbt::read(&mut input.as_slice()).context("failed post-ungzip parse")
-            })
-            .map(|nbt| {
-                NbtTag::Compound(NbtCompound {
-                    child_tags: vec![(nbt.name, nbt.root_tag.into())],
+        let parser = || {
+            nbt::winnow::combinator::alt((
+                nbt::nbt::parsers::root_compound_parser(NbtDecodeOptions::JAVA_1_21_5).map(
+                    |(k, v)| {
+                        OwnedTag::Compound(vec![(
+                            k.into(),
+                            OwnedTag::Compound(
+                                v.into_iter()
+                                    .map(|(k, v)| (k.into(), v.into_owned()))
+                                    .collect(),
+                            ),
+                        )])
+                    },
+                ),
+                nbt::nbt::parsers::unnamed_compound_parser(NbtDecodeOptions::JAVA_1_21_5).map(
+                    |v| {
+                        v.into_iter()
+                            .map(|(k, v)| (k.into(), v.into_owned()))
+                            .collect()
+                    },
+                ),
+            ))
+        };
+
+        if let Ok(parsed) = parser().parse(&input) {
+            parsed
+        } else {
+            let decoded = Vec::new();
+            let mut decoder = GzDecoder::new(decoded);
+            decoder.write_all(&input)?;
+            let input = decoder.finish().context("gzip decode failure")?;
+            input_format = OutputFormat::Gzip6;
+            parser()
+                .parse(&input)
+                .map_err(|e| anyhow!("failed to parse nbt: {e}"))
+                .or_else(|_| {
+                    input_format = OutputFormat::Snbt;
+                    snbt_parser(SnbtDecodeOptions::JAVA_1_21_5)
+                        .parse(
+                            std::str::from_utf8(&input)
+                                .context("failed utf8 check after non-stringified failures")?
+                                .trim_ascii_end(),
+                        )
+                        .map_err(|e| anyhow!("failed to parse snbt: {e}"))
                 })
-            })
-            .or_else(|_| {
-                input_format = OutputFormat::Snbt;
-                std::str::from_utf8(&input)
-                    .context("failed utf8 check after non-stringified failures")?
-                    .trim_ascii_end()
-                    .parse()
-                    .context("failed snbt parse")
-            })
-            .context("input should be NBT or SNBT")?
+                .context("input should be NBT or SNBT")?
+        }
     };
 
     let name = 'name: {
-        if let NbtTag::Compound(ref mut compound) = input
-            && compound.child_tags.len() == 1
+        if let OwnedTag::Compound(ref mut compound) = input
+            && compound.len() == 1
         {
-            let tag = compound.child_tags.remove(0);
-            if let NbtTag::Compound(_) = &tag.1 {
+            let tag = compound.remove(0);
+            if let OwnedTag::Compound(_) = &tag.1 {
                 input = tag.1;
                 break 'name Some(tag.0.clone());
             }
@@ -348,7 +380,7 @@ fn main() -> Result<()> {
     };
 
     if let Some(path) = output {
-        let name = name.unwrap_or_else(String::new);
+        let name = name.unwrap_or_else(SmallJavaString::new);
 
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -360,12 +392,18 @@ fn main() -> Result<()> {
             let tag = match out.len() {
                 0 => bail!("No values to write"),
                 1 => out.remove(0),
-                _ => NbtTag::List(out),
+                _ => OwnedTag::List(out.into_iter().fold(
+                    OwnedList::End(Vec::new()),
+                    |mut acc, x| {
+                        acc.push(x);
+                        acc
+                    },
+                )),
             };
 
             OutputFormat::write_snbt(&mut file, tag)?;
         } else {
-            let NbtTag::Compound(tag) = (match out.len() {
+            let OwnedTag::Compound(tag) = (match out.len() {
                 0 => bail!("No values to write"),
                 1 => out.remove(0),
                 _ => bail!("Too many values to write"),
@@ -373,9 +411,10 @@ fn main() -> Result<()> {
                 bail!("Cannot write a non-Compound value");
             };
 
-            output_format
-                .unwrap()
-                .write(&mut file, Nbt::new(name, tag))?;
+            output_format.unwrap().write(
+                &mut file,
+                OwnedTag::Compound(vec![(name, OwnedTag::Compound(tag))]),
+            )?;
         };
 
         return Ok(());
@@ -383,7 +422,7 @@ fn main() -> Result<()> {
 
     for v in out {
         let quote_mode = match v {
-            NbtTag::String(_) if raw => QuoteMode::Never,
+            OwnedTag::String(_) if raw => QuoteMode::Never,
             _ => quote_mode,
         };
 
