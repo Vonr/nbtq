@@ -10,6 +10,7 @@ use jaq_core::load::{Arena, Loader};
 use jaq_core::{Ctx, Vars, data, unwrap_valr};
 use nbtq_core::Val;
 use nbtq_core::nbt::java_string::SmallJavaString;
+use nbtq_core::nbt::winnow::error::ContextError;
 use nbtq_core::nbt::{self, prelude::*};
 use nbtq_core::print::{QuoteMode, WriterStyles};
 
@@ -270,7 +271,7 @@ fn main() -> Result<()> {
             stdin.read_to_end(&mut input)?;
         }
 
-        let parser = || {
+        fn nbt_parser<'s>() -> impl nbt::winnow::Parser<&'s [u8], OwnedTag, ContextError> {
             nbt::winnow::combinator::alt((
                 nbt::nbt::parsers::root_compound_parser(NbtDecodeOptions::JAVA_1_21_5).map(
                     |(k, v)| {
@@ -292,31 +293,32 @@ fn main() -> Result<()> {
                     },
                 ),
             ))
-        };
-
-        if let Ok(parsed) = parser().parse(&input) {
-            parsed
-        } else {
-            let decoded = Vec::new();
-            let mut decoder = GzDecoder::new(decoded);
-            decoder.write_all(&input)?;
-            let input = decoder.finish().context("gzip decode failure")?;
-            input_format = OutputFormat::Gzip6;
-            parser()
-                .parse(&input)
-                .map_err(|e| anyhow!("failed to parse nbt: {e}"))
-                .or_else(|_| {
-                    input_format = OutputFormat::Snbt;
-                    snbt_parser(SnbtDecodeOptions::JAVA_1_21_5)
-                        .parse(
-                            std::str::from_utf8(&input)
-                                .context("failed utf8 check after non-stringified failures")?
-                                .trim_ascii_end(),
-                        )
-                        .map_err(|e| anyhow!("failed to parse snbt: {e}"))
-                })
-                .context("input should be NBT or SNBT")?
         }
+
+        nbt_parser()
+            .parse(&input)
+            .or_else(|_| {
+                let decoded = Vec::new();
+                let mut decoder = GzDecoder::new(decoded);
+                decoder.write_all(&input)?;
+                let input = decoder.finish().context("gzip decode failure")?;
+                input_format = OutputFormat::Gzip6;
+                match nbt_parser().parse(&input) {
+                    Ok(parsed) => Ok(parsed),
+                    Err(e) => Err(anyhow!("failed to parse nbt: {e}")),
+                }
+            })
+            .or_else(|_| {
+                input_format = OutputFormat::Snbt;
+                snbt_parser(SnbtDecodeOptions::JAVA_1_21_5)
+                    .parse(
+                        std::str::from_utf8(&input)
+                            .context("failed utf8 check after non-stringified failures")?
+                            .trim_ascii_end(),
+                    )
+                    .map_err(|e| anyhow!("failed to parse snbt: {e}"))
+            })
+            .context("input should be NBT or SNBT")?
     };
 
     let name = 'name: {
