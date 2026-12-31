@@ -877,7 +877,7 @@ fn base<D: for<'a> DataT<V<'a> = Val>>() -> Box<[Filter<RunPtr<D>>]> {
                 String(s) => {
                     if s.is_empty() {
                         Err(Error::str(
-                            "@parse expected a non-empty String but got an empty string",
+                            "parse expected a non-empty String but got an empty string",
                         ))
                     } else {
                         s.as_str()
@@ -898,6 +898,11 @@ fn base<D: for<'a> DataT<V<'a> = Val>>() -> Box<[Filter<RunPtr<D>>]> {
                     "@parse expected a non-empty String but got {v:?} instead"
                 ))),
             })
+        }),
+        ("serialized_size", v(0), |cv| {
+            bome(Ok(Val(OwnedTag::Long(
+                cv.1.0.serialized_size().cast_signed(),
+            ))))
         }),
     ])
 }
